@@ -1,31 +1,27 @@
--- Bubble Auto v10 - Barber Empire | DROP only, TAP + short swipe, DEBUG fixed
--- Your debug screenshots proved the real object:
---   Tap at 368,68 -> gui[2]: Frame:Drop size=26x26
---   Tap at 288,306 -> gui[1]: ImageLabel:serum size=22x22 (gold fill inside a Drop)
---   Tap at 475,127 -> gui[1]: Frame:Zone size=204x204 (the big zone, NOT a bubble)
---   Plus: TextButton:ApplyCatch size=832x353 (full-screen drag catcher)
---   Plus: ImageLabel:Hand size=70x70 (tutorial hand, on top of a Drop)
--- So a bubble is EXACTLY a Frame named "Drop", about 3% of screen width
--- (26px on your 832px-wide view). v9 counted 18 "bubbles" in your last
--- screenshot when only 10 gold circles are visible - it was also counting
--- Zone (207px), Hand (70px) and other round frames. v10 counts ONLY Drop.
---
--- Why tap alone only got 6%:
--- The game says "Drag down each line of drops" and it listens for drags
--- on the full-screen ApplyCatch button. A pure Down+Up tap barely registers.
--- v10 still starts with a tap on each Drop, but if that Drop is still there
--- after the tap, it does a tiny 10%-of-screen-height swipe DOWN from that
--- Drop (Down, move down, Up). That is still per-bubble, touch only, no
--- long drag, no top tap. If % is still low after that, it does one full
--- drag down each column, top Drop to bottom Drop - the game's intended move.
---
--- Other v9 bugs fixed from your logs:
--- 1. DEBUG tap numbering: every tap said "tap 1", and DEBUG OFF saved 0 taps.
---    n was #debugTaps+1, and matched taps were never saved, so n never grew.
---    v10 has a separate debugTapCount that grows on every manual tap.
--- 2. "Gold Serum not found: minigame open" spammed every 0.5s during the
---    minigame. AUTO was trying Gold while SMOOTH was open. v10 checks
---    SMOOTH FIRST in AUTO, and never tries Gold during the minigame.
+-- Bubble Auto v11 - Barber Empire | DRAG mode for mobile, DROP only
+-- v10 tap was not working properly on mobile. Why v10 drag failed:
+-- 1. dragThroughPoints jumped straight from one Drop to the next, 50-70px
+--    in one Move event, 0.03s per Drop, whole column in ~0.25s. A Drop is
+--    only 26px wide, so the touch teleported past it - the game never saw
+--    the finger pass through the Drop centre.
+-- 2. The tiny swipe was only 35px in 5 steps, 0.18s total - too fast and
+--    too short for ApplyCatch (full-screen drag catcher) to register.
+-- 3. v10 tapped first, then dragged only if % was still <90 after 3 tap
+--    rounds. The tap Down+Up could reset the drag state.
+-- v11 fixes it - DRAG is now primary, tap is only a fallback:
+-- - One slow drag per column, straight down, same X the whole way.
+-- - Starts 18px ABOVE the top Drop, ends 18px BELOW the bottom Drop.
+-- - Moves max 6px per Move event, 0.018s per step (~55Hz, like a finger),
+--   pauses 0.12s ON each Drop centre, holds Down 0.15s before moving.
+--   A column takes ~1.0-1.4s, not 0.25s.
+-- - Column X is the average X of that column's Drops, so the line is
+--   straight vertical, not zig-zagging between Drops.
+-- - Drags each column twice if % did not move: 2nd pass is even slower
+--   (4px steps, 0.18s pause on each Drop).
+-- - MODE button toggles DRAG / TAP. Default is DRAG. In TAP mode v11
+--   behaves like v10 (tap each Drop, swipe if still there).
+-- - Still DROP only (Frame named "Drop", 26x26), touch only, no mouse,
+--   never taps/drags above 6% of screen height.
 
 local Players = game:GetService("Players")
 local VirtualInputManager = game:GetService("VirtualInputManager")
@@ -62,7 +58,7 @@ local guiParent = getGuiParent()
 for _, parent in ipairs({guiParent, player.PlayerGui}) do
 	pcall(function()
 		for _, child in ipairs(parent:GetChildren()) do
-			if child.Name == "BubbleAutoV5" or child.Name == "BubbleAutoV6" or child.Name == "BubbleAutoV7" or child.Name == "BubbleAutoV8" or child.Name == "BubbleAutoV9" or child.Name == "BubbleAutoV10" then
+			if child.Name == "BubbleAutoV5" or child.Name == "BubbleAutoV6" or child.Name == "BubbleAutoV7" or child.Name == "BubbleAutoV8" or child.Name == "BubbleAutoV9" or child.Name == "BubbleAutoV10" or child.Name == "BubbleAutoV11" then
 				child:Destroy()
 			end
 		end
@@ -85,10 +81,11 @@ local debugTaps = {}
 local debugTapCount = 0
 local isAutoTapping = false
 local lastAutoTapTime = 0
+local dragMode = true -- true = DRAG (default, mobile), false = TAP (v10 style)
 
 -- ===== GUI =====
 local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "BubbleAutoV10"
+ScreenGui.Name = "BubbleAutoV11"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.DisplayOrder = 999
@@ -96,7 +93,7 @@ ScreenGui.IgnoreGuiInset = true
 ScreenGui.Parent = guiParent
 
 local MainFrame = Instance.new("Frame")
-MainFrame.Size = UDim2.new(0, 250, 0, 230)
+MainFrame.Size = UDim2.new(0, 250, 0, 270)
 MainFrame.Position = UDim2.new(0.02, 0, 0.25, 0)
 MainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 28)
 MainFrame.BorderSizePixel = 0
@@ -109,7 +106,7 @@ local Title = Instance.new("TextLabel")
 Title.Size = UDim2.new(1, -75, 0, 28)
 Title.Position = UDim2.new(0, 12, 0, 6)
 Title.BackgroundTransparency = 1
-Title.Text = "🫧 Bubble Auto v10 - DROP"
+Title.Text = "🫧 Bubble Auto v11 - DRAG"
 Title.TextColor3 = Color3.fromRGB(255, 210, 60)
 Title.TextSize = 14
 Title.Font = Enum.Font.GothamBold
@@ -186,9 +183,10 @@ local function makeButton(name, text, y, color)
 end
 
 local AutoBtn = makeButton("AutoBtn", "AUTO: OFF", 62, Color3.fromRGB(180, 40, 40))
-local TapBtn = makeButton("TapBtn", "TAP ONCE", 102, Color3.fromRGB(40, 180, 90))
+local TapBtn = makeButton("TapBtn", "DRAG ONCE", 102, Color3.fromRGB(40, 180, 90))
 local GoldBtn = makeButton("GoldBtn", "⭐ GOLD SERUM", 142, Color3.fromRGB(220, 170, 0))
 local DebugBtn = makeButton("DebugBtn", "🔍 DEBUG: OFF", 182, Color3.fromRGB(90, 90, 110))
+local ModeBtn = makeButton("ModeBtn", "MODE: DRAG", 222, Color3.fromRGB(40, 120, 200))
 
 local function makeDraggable(handle, target, onTap)
 	local dragging = false
@@ -271,6 +269,7 @@ local function tapAt(pos, hold)
 end
 
 -- Tiny swipe down from a point (10% of screen height, ~35px on your view).
+-- Kept only for TAP mode fallback. DRAG mode does not use this.
 local function swipeDownFrom(pos, dist)
 	local vp = camera.ViewportSize
 	dist = dist or (vp.Y * 0.10)
@@ -293,29 +292,72 @@ local function swipeDownFrom(pos, dist)
 	return true
 end
 
--- Full drag through a list of points in order (one column, top to bottom).
-local function dragThroughPoints(points)
+-- Slow mobile drag down ONE column, top to bottom.
+-- points: Drops in this column, sorted top -> bottom.
+-- stepPx: max px per Move event (6 = normal, 4 = slow 2nd pass).
+-- dwell: seconds to pause ON each Drop centre.
+-- Returns false if minigame closed / stopped mid-drag.
+local function dragColumn(points, stepPx, dwell)
 	if #points == 0 then return false end
-	local first = points[1].pos
-	local last = points[#points].pos
 	local vp = camera.ViewportSize
-	if first.Y < vp.Y * MIN_TAP_Y then return false end
+	stepPx = stepPx or 6
+	dwell = dwell or 0.12
+	-- Straight vertical line: average X of this column's Drops.
+	local sumX = 0
+	for _, p in ipairs(points) do sumX = sumX + p.pos.X end
+	local colX = sumX / #points
+	local firstY = points[1].pos.Y
+	local lastY = points[#points].pos.Y
+	-- Start above the first Drop, end below the last Drop, so the drag
+	-- enters and exits each Drop instead of starting on it as a tap.
+	local startY = math.max(firstY - 18, vp.Y * 0.08)
+	local endY = math.min(lastY + 18, vp.Y * 0.98)
+	if startY < vp.Y * MIN_TAP_Y then return false end
+	print("[BubbleAutoV11] drag col X", math.floor(colX), "Y", math.floor(startY), "->", math.floor(endY), "drops", #points, "step", stepPx, "dwell", dwell)
 	local id = nextTouchId()
 	isAutoTapping = true
 	lastAutoTapTime = tick()
-	sendTouch(id, TOUCH_DOWN, first.X, first.Y)
-	task.wait(0.10)
+	-- Down, hold so ApplyCatch registers TouchBegan before any move.
+	sendTouch(id, TOUCH_DOWN, colX, startY)
+	task.wait(0.15)
+	local curY = startY
+	-- Walk down in small steps. At each Drop centre, pause with the
+	-- finger still down - that is what fills that Drop.
 	for _, p in ipairs(points) do
-		sendTouch(id, TOUCH_MOVE, p.pos.X, p.pos.Y)
-		task.wait(0.03)
+		local targetY = p.pos.Y
+		while curY < targetY do
+			if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
+			if not isMinigameOpen() then break end
+			curY = math.min(curY + stepPx, targetY)
+			sendTouch(id, TOUCH_MOVE, colX, curY)
+			lastAutoTapTime = tick()
+			task.wait(0.018)
+		end
+		if not isMinigameOpen() then break end
+		-- Dwell on the Drop centre, re-send a Move to the same spot so
+		-- the game keeps seeing the touch there.
+		sendTouch(id, TOUCH_MOVE, colX, targetY)
+		task.wait(dwell)
 	end
-	-- A little past the last Drop, so the drag passes right through it.
-	sendTouch(id, TOUCH_MOVE, last.X, last.Y + vp.Y * 0.05)
-	task.wait(0.04)
-	sendTouch(id, TOUCH_UP, last.X, last.Y + vp.Y * 0.05)
+	-- Continue to just below the last Drop.
+	while curY < endY do
+		if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
+		if not isMinigameOpen() then break end
+		curY = math.min(curY + stepPx, endY)
+		sendTouch(id, TOUCH_MOVE, colX, curY)
+		lastAutoTapTime = tick()
+		task.wait(0.018)
+	end
+	task.wait(0.05)
+	sendTouch(id, TOUCH_UP, colX, endY)
 	task.wait(0.08)
 	isAutoTapping = false
 	return true
+end
+
+-- Backwards-compatible name: drag a column slowly (used by old callers).
+local function dragThroughPoints(points)
+	return dragColumn(points, 6, 0.12)
 end
 
 -- ===== GUI HELPERS =====
@@ -462,12 +504,12 @@ local function doGoldPick()
 		if tick() - lastGoldFailPrint > 5 then
 			lastGoldFailPrint = tick()
 			Status.Text = "Status: Gold not found (" .. tostring(how) .. ")"
-			print("[BubbleAutoV10] Gold Serum not found:", how)
+			print("[BubbleAutoV11] Gold Serum not found:", how)
 		end
 		return false
 	end
 	Status.Text = "Status: Tapping Gold Serum (" .. how .. ")"
-	print("[BubbleAutoV10] Gold Serum at", math.floor(center.X), math.floor(center.Y), "via", how)
+	print("[BubbleAutoV11] Gold Serum at", math.floor(center.X), math.floor(center.Y), "via", how)
 	lastGoldTap = tick()
 	tapAt(center, 0.16)
 	task.wait(0.7)
@@ -562,7 +604,7 @@ local function findDropPoints()
 			end
 		end
 	end)
-	print("[BubbleAutoV10] Drop frames in GUI:", totalDropNamed, "inside circle:", #drops)
+	print("[BubbleAutoV11] Drop frames in GUI:", totalDropNamed, "inside circle:", #drops)
 
 	local function orderPoints(points)
 		table.sort(points, function(a, b) return a.pos.X < b.pos.X end)
@@ -667,7 +709,7 @@ local function tapOrSwipeDrop(point)
 	task.wait(0.05)
 	if dropStillThere(pos) and isMinigameOpen() then
 		-- Tap did not pop it - tiny swipe down through its Zone.
-		print("[BubbleAutoV10] Drop still there at", math.floor(pos.X), math.floor(pos.Y), "- swiping down")
+		print("[BubbleAutoV11] Drop still there at", math.floor(pos.X), math.floor(pos.Y), "- swiping down")
 		swipeDownFrom(pos)
 	end
 end
@@ -737,15 +779,15 @@ local function handleDebugTap(pos)
 		if obj:IsDescendantOf(ScreenGui) then continue end
 		local txt = ""
 		if obj:IsA("TextLabel") or obj:IsA("TextButton") then txt = obj.Text or "" end
-		print("[BubbleAutoV10][DEBUG] tap", n, "at", math.floor(pos.X), math.floor(pos.Y), "gui[" .. i .. "]:", obj.ClassName .. ":" .. obj.Name .. " text='" .. txt .. "' size=" .. math.floor(obj.AbsoluteSize.X) .. "x" .. math.floor(obj.AbsoluteSize.Y))
+		print("[BubbleAutoV11][DEBUG] tap", n, "at", math.floor(pos.X), math.floor(pos.Y), "gui[" .. i .. "]:", obj.ClassName .. ":" .. obj.Name .. " text='" .. txt .. "' size=" .. math.floor(obj.AbsoluteSize.X) .. "x" .. math.floor(obj.AbsoluteSize.Y))
 		if firstName == "none" and i == 1 then
 			firstName, firstClass, firstSize = obj.Name, obj.ClassName, math.floor(obj.AbsoluteSize.X) .. "x" .. math.floor(obj.AbsoluteSize.Y)
 		end
 	end
 	if #guiList == 0 then
-		print("[BubbleAutoV10][DEBUG] tap", n, "at", math.floor(pos.X), math.floor(pos.Y), "gui: NONE")
+		print("[BubbleAutoV11][DEBUG] tap", n, "at", math.floor(pos.X), math.floor(pos.Y), "gui: NONE")
 	end
-	print("[BubbleAutoV10][DEBUG] tap", n, "Drop at this spot:", dropHere)
+	print("[BubbleAutoV11][DEBUG] tap", n, "Drop at this spot:", dropHere)
 	local points = findDropPoints()
 	local nearest, nearestD = nil, 99999
 	for _, p in ipairs(points) do
@@ -756,15 +798,15 @@ local function handleDebugTap(pos)
 	local info = firstName .. " (" .. firstClass .. ") " .. firstSize
 	if matched then
 		Status.Text = "Debug #" .. n .. ": MATCHED " .. info
-		print("[BubbleAutoV10][DEBUG] MATCHED Drop", nearest.name, "dist", math.floor(nearestD))
+		print("[BubbleAutoV11][DEBUG] MATCHED Drop", nearest.name, "dist", math.floor(nearestD))
 	else
 		Status.Text = "Debug #" .. n .. ": MISSED " .. info .. " - added"
-		print("[BubbleAutoV10][DEBUG] MISSED - nearest Drop was", nearest and math.floor(nearestD) or "none", "px away. Added to auto list.")
+		print("[BubbleAutoV11][DEBUG] MISSED - nearest Drop was", nearest and math.floor(nearestD) or "none", "px away. Added to auto list.")
 		table.insert(debugTaps, {pos = pos, info = info})
 	end
 	showMarker(pos, matched, tostring(n))
 	DebugBtn.Text = "🔍 DEBUG: ON (" .. #debugTaps .. ")"
-	print("[BubbleAutoV10][DEBUG] tap count:", n, "saved taps:", #debugTaps)
+	print("[BubbleAutoV11][DEBUG] tap count:", n, "saved taps:", #debugTaps)
 end
 
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
@@ -785,7 +827,27 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	task.spawn(function() pcall(handleDebugTap, pos) end)
 end)
 
--- ===== CYCLE - tap, swipe if still there, column drag if % low =====
+-- ===== CYCLE - DRAG first (mobile), TAP only as fallback =====
+local function doDragPass(cols, stepPx, dwell, label)
+	local pctBeforePass = getSmoothPercent() or 0
+	local dragged = 0
+	for ci, col in ipairs(cols) do
+		if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
+		if not isMinigameOpen() then break end
+		if #col.points >= 1 then
+			Status.Text = "Status: " .. label .. " col " .. ci .. "/" .. #cols .. " (" .. (getSmoothPercent() or 0) .. "%)"
+			dragColumn(col.points, stepPx, dwell)
+			dragged = dragged + #col.points
+			task.wait(0.25)
+			local pctNow = getSmoothPercent() or pctBeforePass
+			print("[BubbleAutoV11] " .. label .. " col", ci, "pct:", pctNow)
+			if pctNow >= 95 then break end
+		end
+	end
+	task.wait(0.4)
+	return getSmoothPercent() or pctBeforePass, dragged
+end
+
 local function doCycle()
 	if isBusy then return false end
 	if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then return false end
@@ -799,50 +861,75 @@ local function doCycle()
 
 	local pctBefore = getSmoothPercent() or 0
 	local pctAfter = pctBefore
-	local totalTapped = 0
+	local totalDone = 0
 
-	for round = 1, 3 do
-		if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
-		if not isMinigameOpen() then break end
-		local points, cols, source = findDropPoints()
-		for _, dt in ipairs(debugTaps) do
-			local near = false
-			for _, p in ipairs(points) do
-				if (p.pos - dt.pos).Magnitude < 30 then near = true break end
-			end
-			if not near then
-				table.insert(points, {pos = dt.pos, name = "debug", class = "manual"})
-			end
-		end
-		if #points == 0 then break end
-		Status.Text = "Status: Round " .. round .. " tapping " .. #points .. " (" .. source .. ") " .. pctAfter .. "%"
-		print("[BubbleAutoV10] round", round, "Drops:", #points, "source:", source, "pct:", pctAfter, "debug taps:", #debugTaps)
-		for _, p in ipairs(points) do
-			print("[BubbleAutoV10] Drop", math.floor(p.pos.X), math.floor(p.pos.Y), p.name)
-		end
-		for _, p in ipairs(points) do
+	if dragMode then
+		-- DRAG MODE: re-scan, then drag each column slowly, left to right.
+		-- No tapping first - a tap Down+Up can reset the drag state.
+		for pass = 1, 2 do
 			if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
 			if not isMinigameOpen() then break end
-			tapOrSwipeDrop(p)
-			totalTapped = totalTapped + 1
+			if pctAfter >= 95 then break end
+			local points, cols, source = findDropPoints()
+			if #points == 0 then break end
+			Status.Text = "Status: Drag pass " .. pass .. " - " .. #points .. " Drops (" .. source .. ") " .. pctAfter .. "%"
+			print("[BubbleAutoV11] drag pass", pass, "Drops:", #points, "source:", source, "pct:", pctAfter)
+			for _, p in ipairs(points) do
+				print("[BubbleAutoV11] Drop", math.floor(p.pos.X), math.floor(p.pos.Y), p.name)
+			end
+			local stepPx, dwell = 6, 0.12
+			if pass == 2 then stepPx, dwell = 4, 0.18 end
+			local pctPass, n = doDragPass(cols, stepPx, dwell, "Drag pass " .. pass)
+			totalDone = totalDone + n
+			pctAfter = pctPass
+			print("[BubbleAutoV11] pct after drag pass", pass, ":", pctAfter)
+			-- If the first pass moved the %, a 2nd pass is only needed
+			-- if we are still under 90%. If the 1st pass moved nothing
+			-- at all, the 2nd slower pass is the retry.
+			if pctAfter >= 90 then break end
+			-- Re-scan before pass 2, so new / remaining Drops are used.
+			task.wait(0.3)
 		end
-		task.wait(0.4)
-		pctAfter = getSmoothPercent() or pctAfter
-		print("[BubbleAutoV10] pct after round", round, ":", pctAfter)
-		if pctAfter >= 95 or not isMinigameOpen() then break end
+	else
+		-- TAP MODE (v10 style): tap each Drop, swipe if still there.
+		for round = 1, 3 do
+			if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
+			if not isMinigameOpen() then break end
+			local points, cols, source = findDropPoints()
+			for _, dt in ipairs(debugTaps) do
+				local near = false
+				for _, p in ipairs(points) do
+					if (p.pos - dt.pos).Magnitude < 30 then near = true break end
+				end
+				if not near then
+					table.insert(points, {pos = dt.pos, name = "debug", class = "manual"})
+				end
+			end
+			if #points == 0 then break end
+			Status.Text = "Status: Round " .. round .. " tapping " .. #points .. " (" .. source .. ") " .. pctAfter .. "%"
+			for _, p in ipairs(points) do
+				if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
+				if not isMinigameOpen() then break end
+				tapOrSwipeDrop(p)
+				totalDone = totalDone + 1
+			end
+			task.wait(0.4)
+			pctAfter = getSmoothPercent() or pctAfter
+			if pctAfter >= 95 or not isMinigameOpen() then break end
+		end
 	end
 
-	-- Column drags: drag down each line, top Drop to bottom Drop.
+	-- Tap fallback: if drags did not fill it, tap any Drop still there.
 	if pctAfter < 90 and isMinigameOpen() then
-		Status.Text = "Status: Column drags, " .. pctAfter .. "%..."
-		print("[BubbleAutoV10] column drags - pct still", pctAfter)
+		Status.Text = "Status: Tap fallback, " .. pctAfter .. "%..."
+		print("[BubbleAutoV11] tap fallback - pct still", pctAfter)
 		local points, cols, source = findDropPoints()
-		for _, col in ipairs(cols) do
+		for _, p in ipairs(points) do
 			if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
 			if not isMinigameOpen() then break end
-			if #col.points >= 1 then
-				dragThroughPoints(col.points)
-				totalTapped = totalTapped + #col.points
+			if dropStillThere(p.pos) then
+				tapOrSwipeDrop(p)
+				totalDone = totalDone + 1
 			end
 		end
 		task.wait(0.4)
@@ -856,13 +943,13 @@ local function doCycle()
 			if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
 			if not isMinigameOpen() then break end
 			tapAt(p.pos, 0.16)
-			totalTapped = totalTapped + 1
+			totalDone = totalDone + 1
 		end
 		task.wait(0.4)
 		pctAfter = getSmoothPercent() or pctAfter
 	end
 
-	Status.Text = "Status: Done " .. pctBefore .. "% -> " .. pctAfter .. "% (" .. totalTapped .. " taps)"
+	Status.Text = "Status: Done " .. pctBefore .. "% -> " .. pctAfter .. "% (" .. totalDone .. ")"
 	isBusy = false
 	return true
 end
@@ -875,12 +962,28 @@ AutoBtn.MouseButton1Click:Connect(function()
 	else
 		AutoBtn.Text = "AUTO: OFF"
 		AutoBtn.BackgroundColor3 = Color3.fromRGB(180, 40, 40)
-		Status.Text = "Status: Ready - DROP only"
+		Status.Text = "Status: Ready - DRAG mode"
 	end
 end)
 
 TapBtn.MouseButton1Click:Connect(function()
 	task.spawn(function() pcall(doCycle) end)
+end)
+
+ModeBtn.MouseButton1Click:Connect(function()
+	dragMode = not dragMode
+	if dragMode then
+		ModeBtn.Text = "MODE: DRAG"
+		ModeBtn.BackgroundColor3 = Color3.fromRGB(40, 120, 200)
+		TapBtn.Text = "DRAG ONCE"
+		Status.Text = "Status: Mode DRAG - slow column drags"
+	else
+		ModeBtn.Text = "MODE: TAP"
+		ModeBtn.BackgroundColor3 = Color3.fromRGB(120, 120, 120)
+		TapBtn.Text = "TAP ONCE"
+		Status.Text = "Status: Mode TAP - tap each Drop"
+	end
+	print("[BubbleAutoV11] Mode:", dragMode and "DRAG" or "TAP")
 end)
 
 GoldBtn.MouseButton1Click:Connect(function()
@@ -895,12 +998,12 @@ DebugBtn.MouseButton1Click:Connect(function()
 		DebugBtn.Text = "🔍 DEBUG: ON (0)"
 		DebugBtn.BackgroundColor3 = Color3.fromRGB(40, 180, 90)
 		Status.Text = "Debug ON - tap a missed bubble with your finger"
-		print("[BubbleAutoV10] DEBUG ON - tap missed bubbles, they will be identified + saved")
+		print("[BubbleAutoV11] DEBUG ON - tap missed bubbles, they will be identified + saved")
 	else
 		DebugBtn.Text = "🔍 DEBUG: OFF"
 		DebugBtn.BackgroundColor3 = Color3.fromRGB(90, 90, 110)
 		Status.Text = "Debug OFF - saved " .. #debugTaps .. " taps for AUTO"
-		print("[BubbleAutoV10] DEBUG OFF - saved", #debugTaps, "taps, AUTO will tap them too")
+		print("[BubbleAutoV11] DEBUG OFF - saved", #debugTaps, "taps, AUTO will tap them too")
 	end
 end)
 
@@ -920,4 +1023,4 @@ task.spawn(function()
 	end
 end)
 
-print("[BubbleAutoV10] Loaded - DROP only, tap + swipe, DEBUG fixed")
+print("[BubbleAutoV11] Loaded - DRAG mode, slow column drags, DROP only")
