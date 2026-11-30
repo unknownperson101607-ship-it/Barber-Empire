@@ -1,27 +1,33 @@
--- Bubble Auto v11 - Barber Empire | DRAG mode for mobile, DROP only
--- v10 tap was not working properly on mobile. Why v10 drag failed:
--- 1. dragThroughPoints jumped straight from one Drop to the next, 50-70px
---    in one Move event, 0.03s per Drop, whole column in ~0.25s. A Drop is
---    only 26px wide, so the touch teleported past it - the game never saw
---    the finger pass through the Drop centre.
--- 2. The tiny swipe was only 35px in 5 steps, 0.18s total - too fast and
---    too short for ApplyCatch (full-screen drag catcher) to register.
--- 3. v10 tapped first, then dragged only if % was still <90 after 3 tap
---    rounds. The tap Down+Up could reset the drag state.
--- v11 fixes it - DRAG is now primary, tap is only a fallback:
--- - One slow drag per column, straight down, same X the whole way.
--- - Starts 18px ABOVE the top Drop, ends 18px BELOW the bottom Drop.
--- - Moves max 6px per Move event, 0.018s per step (~55Hz, like a finger),
---   pauses 0.12s ON each Drop centre, holds Down 0.15s before moving.
---   A column takes ~1.0-1.4s, not 0.25s.
--- - Column X is the average X of that column's Drops, so the line is
---   straight vertical, not zig-zagging between Drops.
--- - Drags each column twice if % did not move: 2nd pass is even slower
---   (4px steps, 0.18s pause on each Drop).
--- - MODE button toggles DRAG / TAP. Default is DRAG. In TAP mode v11
---   behaves like v10 (tap each Drop, swipe if still there).
--- - Still DROP only (Frame named "Drop", 26x26), touch only, no mouse,
---   never taps/drags above 6% of screen height.
+-- Bubble Auto v12 - Barber Empire | DRAG fixed + GOLD DEBUG
+-- Your v11 logs proved the drag bug:
+--   00:28:31 drag pass 1 Drops: 12 pct: 0, Drops at X 375/424/473, Y 59/102/145/188
+--   00:28:31 drag col X 375 Y 41 -> 206 drops 4 step 6 dwell 0.12
+--   ... then NOTHING for 8+ seconds, no "col 1 pct", no col 424/473.
+--   00:28:39 DEBUG ON, 00:29:26 DEBUG OFF saved 0 taps.
+-- Why: dragColumn called isMinigameOpen() on EVERY 6px step. That scans
+-- ALL of PlayerGui + CoreGui for "smooth" text, every step, so each step
+-- took ~0.3s instead of 0.018s. One column took 8-30s, the touch was
+-- held down so long the game timed it out, and % stayed 0.
+-- v12 fixes it:
+-- - dragColumn does NO GUI scans at all while dragging. Down, Move in
+--   6px steps with only task.wait(0.018), dwell 0.12s on each Drop,
+--   Up. A column now really takes ~1.3s. Minigame / % are checked
+--   only BETWEEN columns, never between steps.
+-- - getSmoothPercent is now fast: it caches the % TextLabel once per
+--   cycle and just reads its .Text, instead of scanning the whole GUI
+--   after every column.
+-- - The 1 error in your console (ProfilerDataParser:17 attempt to
+--   iterate over a nil value) is a Roblox CoreScript, not Bubble Auto.
+--   Ignore it - it was there at 00:17:05, before v11 even loaded.
+-- GOLD DEBUG (new, for when you manually pick Gold Serum):
+-- - Turn DEBUG ON, tap Gold Serum on the ADD A PRODUCT screen with
+--   your finger. Script prints that button's name/text/size, says
+--   if it is Gold (+187%) or not, shows a green marker, and SAVES
+--   that exact spot. AUTO will tap that saved spot FIRST next time.
+-- - If you tap Gold manually with DEBUG OFF, script still detects
+--   it (bottom-area tap on a +187%/gold button) and saves it, and
+--   when SMOOTH opens it says "Gold Serum picked manually".
+-- - doGoldPick now tries your saved Gold spot first, then the +187% scan.
 
 local Players = game:GetService("Players")
 local VirtualInputManager = game:GetService("VirtualInputManager")
@@ -58,7 +64,7 @@ local guiParent = getGuiParent()
 for _, parent in ipairs({guiParent, player.PlayerGui}) do
 	pcall(function()
 		for _, child in ipairs(parent:GetChildren()) do
-			if child.Name == "BubbleAutoV5" or child.Name == "BubbleAutoV6" or child.Name == "BubbleAutoV7" or child.Name == "BubbleAutoV8" or child.Name == "BubbleAutoV9" or child.Name == "BubbleAutoV10" or child.Name == "BubbleAutoV11" then
+			if child.Name == "BubbleAutoV5" or child.Name == "BubbleAutoV6" or child.Name == "BubbleAutoV7" or child.Name == "BubbleAutoV8" or child.Name == "BubbleAutoV9" or child.Name == "BubbleAutoV10" or child.Name == "BubbleAutoV11" or child.Name == "BubbleAutoV12" then
 				child:Destroy()
 			end
 		end
@@ -82,10 +88,14 @@ local debugTapCount = 0
 local isAutoTapping = false
 local lastAutoTapTime = 0
 local dragMode = true -- true = DRAG (default, mobile), false = TAP (v10 style)
+local manualGoldPos = nil -- saved by GOLD DEBUG / manual Gold tap
+local manualGoldInfo = ""
+local lastManualGoldTap = 0
+local goldDebugCount = 0
 
 -- ===== GUI =====
 local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "BubbleAutoV11"
+ScreenGui.Name = "BubbleAutoV12"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.DisplayOrder = 999
@@ -106,7 +116,7 @@ local Title = Instance.new("TextLabel")
 Title.Size = UDim2.new(1, -75, 0, 28)
 Title.Position = UDim2.new(0, 12, 0, 6)
 Title.BackgroundTransparency = 1
-Title.Text = "🫧 Bubble Auto v11 - DRAG"
+Title.Text = "🫧 Bubble Auto v12 - DRAG"
 Title.TextColor3 = Color3.fromRGB(255, 210, 60)
 Title.TextSize = 14
 Title.Font = Enum.Font.GothamBold
@@ -313,7 +323,8 @@ local function dragColumn(points, stepPx, dwell)
 	local startY = math.max(firstY - 18, vp.Y * 0.08)
 	local endY = math.min(lastY + 18, vp.Y * 0.98)
 	if startY < vp.Y * MIN_TAP_Y then return false end
-	print("[BubbleAutoV11] drag col X", math.floor(colX), "Y", math.floor(startY), "->", math.floor(endY), "drops", #points, "step", stepPx, "dwell", dwell)
+	print("[BubbleAutoV12] drag col X", math.floor(colX), "Y", math.floor(startY), "->", math.floor(endY), "drops", #points, "step", stepPx, "dwell", dwell)
+	local dragStart = tick()
 	local id = nextTouchId()
 	isAutoTapping = true
 	lastAutoTapTime = tick()
@@ -321,19 +332,19 @@ local function dragColumn(points, stepPx, dwell)
 	sendTouch(id, TOUCH_DOWN, colX, startY)
 	task.wait(0.15)
 	local curY = startY
-	-- Walk down in small steps. At each Drop centre, pause with the
-	-- finger still down - that is what fills that Drop.
+	-- Walk down in small steps. NO GUI scans in here - v11 called
+	-- isMinigameOpen() every step and each scan took ~0.3s, so a
+	-- 1.3s drag took 8-30s. Only cheap stop checks here.
 	for _, p in ipairs(points) do
 		local targetY = p.pos.Y
 		while curY < targetY do
 			if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
-			if not isMinigameOpen() then break end
 			curY = math.min(curY + stepPx, targetY)
 			sendTouch(id, TOUCH_MOVE, colX, curY)
 			lastAutoTapTime = tick()
 			task.wait(0.018)
 		end
-		if not isMinigameOpen() then break end
+		if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
 		-- Dwell on the Drop centre, re-send a Move to the same spot so
 		-- the game keeps seeing the touch there.
 		sendTouch(id, TOUCH_MOVE, colX, targetY)
@@ -342,7 +353,6 @@ local function dragColumn(points, stepPx, dwell)
 	-- Continue to just below the last Drop.
 	while curY < endY do
 		if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
-		if not isMinigameOpen() then break end
 		curY = math.min(curY + stepPx, endY)
 		sendTouch(id, TOUCH_MOVE, colX, curY)
 		lastAutoTapTime = tick()
@@ -352,6 +362,7 @@ local function dragColumn(points, stepPx, dwell)
 	sendTouch(id, TOUCH_UP, colX, endY)
 	task.wait(0.08)
 	isAutoTapping = false
+	print("[BubbleAutoV12] drag col done X", math.floor(colX), "took", string.format("%.2f", tick() - dragStart), "s")
 	return true
 end
 
@@ -405,21 +416,36 @@ local function isProductChoiceOpen()
 	return false
 end
 
+-- Fast % reader: cache the % TextLabel once, then just read .Text.
+-- v11 re-scanned the whole GUI after every column, which was slow.
+local smoothPctLabel = nil
 local function getSmoothPercent()
+	-- Fast path: cached label still exists and is a % label.
+	if smoothPctLabel then
+		local ok, txt = pcall(function() return smoothPctLabel.Text end)
+		if ok and txt then
+			local n = string.match(txt, "^(%d+)%%$")
+			if n then return tonumber(n) end
+			local m = string.match(txt, "(%d+)%%")
+			if m then return tonumber(m) end
+		end
+		smoothPctLabel = nil
+	end
 	local best, exact = nil, nil
 	pcall(function()
-		for _, parent in ipairs({player.PlayerGui, game:GetService("CoreGui")}) do
-			for _, obj in ipairs(parent:GetDescendants()) do
-				if obj:IsA("TextLabel") and obj.Visible then
-					local txt = obj.Text or ""
-					local n = string.match(txt, "^(%d+)%%$")
-					if n and obj.AbsolutePosition.Y > camera.ViewportSize.Y * 0.65 then
-						exact = tonumber(n)
-					end
-					local m = string.match(txt, "(%d+)%%")
-					if m and obj.AbsolutePosition.Y > camera.ViewportSize.Y * 0.65 then
-						best = tonumber(m)
-					end
+		-- PlayerGui only - the % bar is there, CoreGui scan was wasted time.
+		for _, obj in ipairs(player.PlayerGui:GetDescendants()) do
+			if obj:IsA("TextLabel") and obj.Visible then
+				local txt = obj.Text or ""
+				local n = string.match(txt, "^(%d+)%%$")
+				if n and obj.AbsolutePosition.Y > camera.ViewportSize.Y * 0.65 then
+					exact = tonumber(n)
+					smoothPctLabel = obj
+				end
+				local m = string.match(txt, "(%d+)%%")
+				if m and obj.AbsolutePosition.Y > camera.ViewportSize.Y * 0.65 then
+					best = tonumber(m)
+					if not smoothPctLabel then smoothPctLabel = obj end
 				end
 			end
 		end
@@ -472,8 +498,89 @@ local function scanBottomButtons()
 	return out
 end
 
+-- Forward declaration: showMarker is defined in the DEBUG section
+-- below, but GOLD DEBUG (here) calls it, so it must exist first.
+local showMarker
+
+-- Which bottom product button contains this tap point, if any?
+local function findBottomButtonAt(pos)
+	local buttons = scanBottomButtons()
+	local best, bestD = nil, 99999
+	for _, b in ipairs(buttons) do
+		local obj = b.obj
+		local ok, ap, asz = pcall(function() return obj.AbsolutePosition, obj.AbsoluteSize end)
+		if ok and ap and asz then
+			if pos.X >= ap.X and pos.X <= ap.X + asz.X and pos.Y >= ap.Y and pos.Y <= ap.Y + asz.Y then
+				return b
+			end
+		end
+		local d = (b.center - pos).Magnitude
+		if d < bestD then bestD, best = d, b end
+	end
+	if best and bestD < 100 then return best end
+	return nil
+end
+
+-- GOLD DEBUG: user taps a product button with his finger.
+-- Prints every bottom button seen, identifies the tapped one,
+-- saves it ONLY if it is Gold Serum (+187% / gold in name/text).
+local function handleGoldDebugTap(pos)
+	goldDebugCount = goldDebugCount + 1
+	local n = goldDebugCount
+	local buttons = scanBottomButtons()
+	for i, b in ipairs(buttons) do
+		print("[BubbleAutoV12][GOLD-DEBUG] button[" .. i .. "]:", b.name, "|", b.text, "| centre", math.floor(b.center.X), math.floor(b.center.Y))
+	end
+	local b = findBottomButtonAt(pos)
+	if not b then
+		Status.Text = "Gold Debug #" .. n .. ": no product button at tap"
+		print("[BubbleAutoV12][GOLD-DEBUG] tap", n, "at", math.floor(pos.X), math.floor(pos.Y), "no bottom button there, scanned", #buttons)
+		showMarker(pos, false, tostring(n))
+		return false
+	end
+	local isGold = string.find(b.nospace, "goldserum", 1, true) or string.find(b.text, "187", 1, true) or string.find(b.name, "gold", 1, true) or string.find(b.text, "gold serum", 1, true)
+	local info = b.name .. " | " .. b.text
+	print("[BubbleAutoV12][GOLD-DEBUG] tap", n, "at", math.floor(pos.X), math.floor(pos.Y), "->", info, "isGold:", isGold)
+	if isGold then
+		manualGoldPos = b.center
+		manualGoldInfo = info
+		lastManualGoldTap = tick()
+		Status.Text = "Gold Debug #" .. n .. ": GOLD SAVED ⭐ " .. b.name
+		print("[BubbleAutoV12][GOLD-DEBUG] GOLD SAVED at", math.floor(b.center.X), math.floor(b.center.Y), "- AUTO will tap this spot first")
+		showMarker(pos, true, tostring(n))
+		return true
+	else
+		Status.Text = "Gold Debug #" .. n .. ": NOT Gold - " .. b.name
+		print("[BubbleAutoV12][GOLD-DEBUG] NOT Gold, that was", b.name, "- Gold was not saved, tap the +187% button instead")
+		showMarker(pos, false, tostring(n))
+		return false
+	end
+end
+
+-- Manual Gold tap with DEBUG OFF: if you tap Gold yourself on the
+-- product screen, save that spot so AUTO uses it next time, and
+-- remember when it happened so SMOOTH opening confirms the pick.
+local function checkManualGoldTap(pos)
+	if isMinigameOpen() then return end
+	if not isProductChoiceOpen() then return end
+	local b = findBottomButtonAt(pos)
+	if not b then return end
+	local isGold = string.find(b.nospace, "goldserum", 1, true) or string.find(b.text, "187", 1, true) or string.find(b.name, "gold", 1, true)
+	if isGold then
+		manualGoldPos = b.center
+		manualGoldInfo = b.name .. " | " .. b.text
+		lastManualGoldTap = tick()
+		Status.Text = "Gold picked manually ⭐ - saved for AUTO"
+		print("[BubbleAutoV12] Manual Gold tap detected at", math.floor(b.center.X), math.floor(b.center.Y), "- saved, isGold:", isGold)
+	end
+end
+
 local function findGoldSerumCenter()
 	if isMinigameOpen() then return nil, "minigame open" end
+	-- Saved Gold spot from GOLD DEBUG / manual tap comes first.
+	if manualGoldPos then
+		return manualGoldPos, "saved Gold spot"
+	end
 	local buttons = scanBottomButtons()
 	for _, b in ipairs(buttons) do
 		if string.find(b.nospace, "goldserum", 1, true) or string.find(b.text, "187", 1, true) then
@@ -496,7 +603,14 @@ local function findGoldSerumCenter()
 end
 
 local function doGoldPick()
-	if isMinigameOpen() then return false end -- silent, no spam
+	if isMinigameOpen() then
+		-- If you just tapped Gold manually, SMOOTH opening confirms it.
+		if tick() - lastManualGoldTap < 10 then
+			Status.Text = "Status: Gold Serum picked manually ⭐"
+			print("[BubbleAutoV12] Gold Serum picked manually, SMOOTH open")
+		end
+		return false
+	end -- silent, no spam
 	if tick() - lastGoldTap < 1 then return false end
 	local center, how = findGoldSerumCenter()
 	if not center then
@@ -504,22 +618,40 @@ local function doGoldPick()
 		if tick() - lastGoldFailPrint > 5 then
 			lastGoldFailPrint = tick()
 			Status.Text = "Status: Gold not found (" .. tostring(how) .. ")"
-			print("[BubbleAutoV11] Gold Serum not found:", how)
+			print("[BubbleAutoV12] Gold Serum not found:", how)
 		end
 		return false
 	end
 	Status.Text = "Status: Tapping Gold Serum (" .. how .. ")"
-	print("[BubbleAutoV11] Gold Serum at", math.floor(center.X), math.floor(center.Y), "via", how)
+	print("[BubbleAutoV12] Gold Serum at", math.floor(center.X), math.floor(center.Y), "via", how)
 	lastGoldTap = tick()
 	tapAt(center, 0.16)
 	task.wait(0.7)
-	if not findGoldSerumCenter() then
+	-- Success = product choice closed (or SMOOTH opened). Do NOT use
+	-- findGoldSerumCenter here - it returns the saved spot even after
+	-- a successful tap, so it would never say "gone".
+	if not isProductChoiceOpen() then
 		Status.Text = "Status: Gold Serum picked ⭐"
 		return true
 	end
+	-- Saved spot did not work - clear it and fall back to the +187% scan.
+	if how == "saved Gold spot" then
+		manualGoldPos = nil
+		print("[BubbleAutoV12] Saved Gold spot failed, cleared - falling back to +187% scan")
+		center, how = findGoldSerumCenter()
+		if not center then return false end
+		tapAt(center, 0.22)
+		task.wait(0.7)
+		if not isProductChoiceOpen() then
+			Status.Text = "Status: Gold Serum picked ⭐"
+			return true
+		end
+		Status.Text = "Status: Gold tap failed at " .. math.floor(center.X) .. "," .. math.floor(center.Y)
+		return false
+	end
 	tapAt(center, 0.22)
 	task.wait(0.7)
-	if not findGoldSerumCenter() and not isProductChoiceOpen() then
+	if not isProductChoiceOpen() then
 		Status.Text = "Status: Gold Serum picked ⭐"
 		return true
 	end
@@ -604,7 +736,7 @@ local function findDropPoints()
 			end
 		end
 	end)
-	print("[BubbleAutoV11] Drop frames in GUI:", totalDropNamed, "inside circle:", #drops)
+	print("[BubbleAutoV12] Drop frames in GUI:", totalDropNamed, "inside circle:", #drops)
 
 	local function orderPoints(points)
 		table.sort(points, function(a, b) return a.pos.X < b.pos.X end)
@@ -709,7 +841,7 @@ local function tapOrSwipeDrop(point)
 	task.wait(0.05)
 	if dropStillThere(pos) and isMinigameOpen() then
 		-- Tap did not pop it - tiny swipe down through its Zone.
-		print("[BubbleAutoV11] Drop still there at", math.floor(pos.X), math.floor(pos.Y), "- swiping down")
+		print("[BubbleAutoV12] Drop still there at", math.floor(pos.X), math.floor(pos.Y), "- swiping down")
 		swipeDownFrom(pos)
 	end
 end
@@ -731,7 +863,7 @@ local function sweepPoints()
 end
 
 -- ===== DEBUG =====
-local function showMarker(pos, matched, label)
+showMarker = function(pos, matched, label)
 	pcall(function()
 		local m = Instance.new("Frame")
 		m.Size = UDim2.new(0, 28, 0, 28)
@@ -758,6 +890,13 @@ local function showMarker(pos, matched, label)
 end
 
 local function handleDebugTap(pos)
+	-- Gold first: if the product screen is open, or the tap is in the
+	-- bottom product area, this is a GOLD debug tap, not a bubble tap.
+	-- Otherwise a Gold tap would be saved as a bubble spot by mistake.
+	if isProductChoiceOpen() or pos.Y > camera.ViewportSize.Y * 0.70 then
+		handleGoldDebugTap(pos)
+		return
+	end
 	debugTapCount = debugTapCount + 1
 	local n = debugTapCount
 	local guiList = {}
@@ -779,15 +918,15 @@ local function handleDebugTap(pos)
 		if obj:IsDescendantOf(ScreenGui) then continue end
 		local txt = ""
 		if obj:IsA("TextLabel") or obj:IsA("TextButton") then txt = obj.Text or "" end
-		print("[BubbleAutoV11][DEBUG] tap", n, "at", math.floor(pos.X), math.floor(pos.Y), "gui[" .. i .. "]:", obj.ClassName .. ":" .. obj.Name .. " text='" .. txt .. "' size=" .. math.floor(obj.AbsoluteSize.X) .. "x" .. math.floor(obj.AbsoluteSize.Y))
+		print("[BubbleAutoV12][DEBUG] tap", n, "at", math.floor(pos.X), math.floor(pos.Y), "gui[" .. i .. "]:", obj.ClassName .. ":" .. obj.Name .. " text='" .. txt .. "' size=" .. math.floor(obj.AbsoluteSize.X) .. "x" .. math.floor(obj.AbsoluteSize.Y))
 		if firstName == "none" and i == 1 then
 			firstName, firstClass, firstSize = obj.Name, obj.ClassName, math.floor(obj.AbsoluteSize.X) .. "x" .. math.floor(obj.AbsoluteSize.Y)
 		end
 	end
 	if #guiList == 0 then
-		print("[BubbleAutoV11][DEBUG] tap", n, "at", math.floor(pos.X), math.floor(pos.Y), "gui: NONE")
+		print("[BubbleAutoV12][DEBUG] tap", n, "at", math.floor(pos.X), math.floor(pos.Y), "gui: NONE")
 	end
-	print("[BubbleAutoV11][DEBUG] tap", n, "Drop at this spot:", dropHere)
+	print("[BubbleAutoV12][DEBUG] tap", n, "Drop at this spot:", dropHere)
 	local points = findDropPoints()
 	local nearest, nearestD = nil, 99999
 	for _, p in ipairs(points) do
@@ -798,23 +937,30 @@ local function handleDebugTap(pos)
 	local info = firstName .. " (" .. firstClass .. ") " .. firstSize
 	if matched then
 		Status.Text = "Debug #" .. n .. ": MATCHED " .. info
-		print("[BubbleAutoV11][DEBUG] MATCHED Drop", nearest.name, "dist", math.floor(nearestD))
+		print("[BubbleAutoV12][DEBUG] MATCHED Drop", nearest.name, "dist", math.floor(nearestD))
 	else
 		Status.Text = "Debug #" .. n .. ": MISSED " .. info .. " - added"
-		print("[BubbleAutoV11][DEBUG] MISSED - nearest Drop was", nearest and math.floor(nearestD) or "none", "px away. Added to auto list.")
+		print("[BubbleAutoV12][DEBUG] MISSED - nearest Drop was", nearest and math.floor(nearestD) or "none", "px away. Added to auto list.")
 		table.insert(debugTaps, {pos = pos, info = info})
 	end
 	showMarker(pos, matched, tostring(n))
 	DebugBtn.Text = "🔍 DEBUG: ON (" .. #debugTaps .. ")"
-	print("[BubbleAutoV11][DEBUG] tap count:", n, "saved taps:", #debugTaps)
+	print("[BubbleAutoV12][DEBUG] tap count:", n, "saved taps:", #debugTaps)
 end
 
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if input.UserInputType ~= Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+	local pos = input.Position
+	-- Manual Gold tap, DEBUG OFF: if the product screen is open and
+	-- you tap a bottom product button yourself, save it if it is Gold.
+	if not debugEnabled and not isAutoTapping and tick() - lastAutoTapTime >= 0.4 then
+		if pos.Y > camera.ViewportSize.Y * 0.70 and pos.Y >= camera.ViewportSize.Y * MIN_TAP_Y then
+			task.spawn(function() pcall(checkManualGoldTap, pos) end)
+		end
+	end
 	if not debugEnabled then return end
 	if isAutoTapping then return end
 	if tick() - lastAutoTapTime < 0.4 then return end
-	if input.UserInputType ~= Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
-	local pos = input.Position
 	if MainFrame.Visible then
 		local fp, fs = MainFrame.AbsolutePosition, MainFrame.AbsoluteSize
 		if pos.X >= fp.X and pos.X <= fp.X + fs.X and pos.Y >= fp.Y and pos.Y <= fp.Y + fs.Y then return end
@@ -840,7 +986,7 @@ local function doDragPass(cols, stepPx, dwell, label)
 			dragged = dragged + #col.points
 			task.wait(0.25)
 			local pctNow = getSmoothPercent() or pctBeforePass
-			print("[BubbleAutoV11] " .. label .. " col", ci, "pct:", pctNow)
+			print("[BubbleAutoV12] " .. label .. " col", ci, "pct:", pctNow)
 			if pctNow >= 95 then break end
 		end
 	end
@@ -873,16 +1019,16 @@ local function doCycle()
 			local points, cols, source = findDropPoints()
 			if #points == 0 then break end
 			Status.Text = "Status: Drag pass " .. pass .. " - " .. #points .. " Drops (" .. source .. ") " .. pctAfter .. "%"
-			print("[BubbleAutoV11] drag pass", pass, "Drops:", #points, "source:", source, "pct:", pctAfter)
+			print("[BubbleAutoV12] drag pass", pass, "Drops:", #points, "source:", source, "pct:", pctAfter)
 			for _, p in ipairs(points) do
-				print("[BubbleAutoV11] Drop", math.floor(p.pos.X), math.floor(p.pos.Y), p.name)
+				print("[BubbleAutoV12] Drop", math.floor(p.pos.X), math.floor(p.pos.Y), p.name)
 			end
 			local stepPx, dwell = 6, 0.12
 			if pass == 2 then stepPx, dwell = 4, 0.18 end
 			local pctPass, n = doDragPass(cols, stepPx, dwell, "Drag pass " .. pass)
 			totalDone = totalDone + n
 			pctAfter = pctPass
-			print("[BubbleAutoV11] pct after drag pass", pass, ":", pctAfter)
+			print("[BubbleAutoV12] pct after drag pass", pass, ":", pctAfter)
 			-- If the first pass moved the %, a 2nd pass is only needed
 			-- if we are still under 90%. If the 1st pass moved nothing
 			-- at all, the 2nd slower pass is the retry.
@@ -922,7 +1068,7 @@ local function doCycle()
 	-- Tap fallback: if drags did not fill it, tap any Drop still there.
 	if pctAfter < 90 and isMinigameOpen() then
 		Status.Text = "Status: Tap fallback, " .. pctAfter .. "%..."
-		print("[BubbleAutoV11] tap fallback - pct still", pctAfter)
+		print("[BubbleAutoV12] tap fallback - pct still", pctAfter)
 		local points, cols, source = findDropPoints()
 		for _, p in ipairs(points) do
 			if _G.BubbleAutoStop or _G.BubbleAutoRunId ~= RUN_ID then break end
@@ -983,7 +1129,7 @@ ModeBtn.MouseButton1Click:Connect(function()
 		TapBtn.Text = "TAP ONCE"
 		Status.Text = "Status: Mode TAP - tap each Drop"
 	end
-	print("[BubbleAutoV11] Mode:", dragMode and "DRAG" or "TAP")
+	print("[BubbleAutoV12] Mode:", dragMode and "DRAG" or "TAP")
 end)
 
 GoldBtn.MouseButton1Click:Connect(function()
@@ -998,12 +1144,12 @@ DebugBtn.MouseButton1Click:Connect(function()
 		DebugBtn.Text = "🔍 DEBUG: ON (0)"
 		DebugBtn.BackgroundColor3 = Color3.fromRGB(40, 180, 90)
 		Status.Text = "Debug ON - tap a missed bubble with your finger"
-		print("[BubbleAutoV11] DEBUG ON - tap missed bubbles, they will be identified + saved")
+		print("[BubbleAutoV12] DEBUG ON - tap missed bubbles, they will be identified + saved")
 	else
 		DebugBtn.Text = "🔍 DEBUG: OFF"
 		DebugBtn.BackgroundColor3 = Color3.fromRGB(90, 90, 110)
-		Status.Text = "Debug OFF - saved " .. #debugTaps .. " taps for AUTO"
-		print("[BubbleAutoV11] DEBUG OFF - saved", #debugTaps, "taps, AUTO will tap them too")
+		Status.Text = "Debug OFF - checked " .. debugTapCount .. " taps, saved " .. #debugTaps .. " missed, Gold " .. (manualGoldPos and "SAVED" or "none")
+		print("[BubbleAutoV12] DEBUG OFF - checked", debugTapCount, "taps, saved", #debugTaps, "missed bubbles, Gold saved:", manualGoldPos ~= nil)
 	end
 end)
 
@@ -1023,4 +1169,4 @@ task.spawn(function()
 	end
 end)
 
-print("[BubbleAutoV11] Loaded - DRAG mode, slow column drags, DROP only")
+print("[BubbleAutoV12] Loaded - DRAG fixed (no scans while dragging), GOLD DEBUG")
